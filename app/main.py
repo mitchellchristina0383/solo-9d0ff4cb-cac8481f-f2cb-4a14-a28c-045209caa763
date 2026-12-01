@@ -3,10 +3,13 @@
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
+from .attribution import aggregate_wait_attribution, decimal_to_ms
 from .config import Settings
 from .models import (
+    AttributionOut,
+    AttributionQueryIn,
     BucketOut,
     BucketSample,
     ChainAccepted,
@@ -16,9 +19,10 @@ from .models import (
     ReportAccepted,
     ReportIn,
     RouteBucket,
+    ServiceAttributionOut,
     StatsOut,
 )
-from .store import HistogramStore, Snapshot
+from .store import AttributionSnapshot, HistogramStore, Snapshot
 
 # How many buckets to render between event-loop yields inside one response.
 # Keeps a wide query from monopolising the loop while it serialises itself.
@@ -38,6 +42,11 @@ chain-bearing request.
   *latest* first report; buckets with no surviving chain return null.
 * One query may span several routes and always reflects a single instant.
 * Reports and evictions keep working while a query is in flight.
+* ``GET /viz/attribution?route=...&bucket=...`` ranks the downstream waits
+  recorded in ``payload.downstream_spans`` for one bucket: per-service
+  exclusive wait totals plus the multi-service overlap total. Attribution is
+  paired to a report and survives chain-body eviction; chains evicted before
+  pairing must be re-delivered.
 
 Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100) and
 ``HISTOGRAM_MAX_CHAINS`` (default 100).
@@ -162,6 +171,125 @@ def create_app(
     async def query_buckets_post(payload: QueryIn, store: StoreDep) -> QueryResult:
         return await _render_query(store, payload.routes)
 
+    # --------------------------------------------------------- wait attribution
+
+    attribution_description = """
+Wait-attribution for **one route and bucket number** (`bucket` is the bucket
+index shown by `/viz/buckets`).
+
+Reads the gateway-recorded direct downstream intervals in each paired chain's
+`payload.downstream_spans`:
+
+```json
+{"downstream_spans": [
+  {"service": "gateway", "start_ms": 0, "end_ms": 12},
+  {"service": "orders", "start_ms": 5, "end_ms": 20}
+]}
+```
+
+Semantics:
+
+* intervals share one millisecond clock, are finite, and satisfy
+  `start_ms < end_ms`;
+* overlapping intervals of the **same service** are merged and counted once;
+* time covered by exactly one service is that service's
+  `exclusive_wait_ms`; time covered by two or more services at once is the
+  single `multi_service_overlap_ms`;
+* `downstream_spans: []` is attributable with zero wait; a missing array or
+  any illegal interval withdraws that trace's attribution;
+* attribution is paired with the `/reports` record and survives chain-body
+  eviction; chains evicted before pairing need re-delivery;
+* the answer is a snapshot at query start; aggregation yields while reports
+  and chains keep being acknowledged.
+
+The response keeps the canonical fields (`total_requests`,
+`attributable_requests`, `services[].exclusive_wait_ms`,
+`multi_service_overlap_ms`) plus a few compact compatibility aliases.
+"""
+
+    @app.get(
+        "/viz/attribution",
+        response_model=AttributionOut,
+        tags=["query"],
+        summary="Downstream wait attribution for one route + bucket",
+        description=attribution_description,
+    )
+    @app.get(
+        "/viz/bucket-attribution",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/viz/wait-attribution",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/viz/downstream-attribution",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/viz/attributions",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/viz/downstream-waits",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    @app.get(
+        "/attribution",
+        response_model=AttributionOut,
+        include_in_schema=False,
+    )
+    async def get_attribution(
+        store: StoreDep,
+        route: Annotated[
+            str,
+            Query(
+                min_length=1,
+                description="Route name, exactly as posted to /reports.",
+            ),
+        ],
+        bucket: Annotated[
+            int | None,
+            Query(
+                ge=0,
+                description="Bucket number (index from /viz/buckets).",
+            ),
+        ] = None,
+        bucket_index: Annotated[
+            int | None, Query(ge=0, include_in_schema=False)
+        ] = None,
+        index: Annotated[int | None, Query(ge=0, include_in_schema=False)] = None,
+    ) -> AttributionOut:
+        bucket_no = _resolve_bucket_number(bucket, bucket_index, index)
+        route_name = route.strip()
+        if not route_name:
+            raise HTTPException(status_code=422, detail="route must not be blank")
+        return await _render_attribution(store, route_name, bucket_no)
+
+    @app.post(
+        "/viz/attribution",
+        response_model=AttributionOut,
+        tags=["query"],
+        summary="Downstream wait attribution (JSON body)",
+        description=(
+            "Same snapshot and aggregation as `GET /viz/attribution`, taking "
+            "`{\"route\": ..., \"bucket\": ...}` in the request body."
+        ),
+    )
+    async def post_attribution(
+        payload: AttributionQueryIn, store: StoreDep
+    ) -> AttributionOut:
+        try:
+            bucket_no = payload.resolved_bucket()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return await _render_attribution(store, payload.route, bucket_no)
+
     # ------------------------------------------------------------------- ops
 
     @app.get("/healthz", tags=["ops"], summary="Liveness and counters")
@@ -174,6 +302,7 @@ def create_app(
             "unique_reports": stats.unique_reports,
             "used_buckets": stats.used_buckets,
             "chains_retained": stats.chains_retained,
+            "wait_attributions": stats.wait_attributions,
             "version": stats.version,
         }
 
@@ -187,6 +316,7 @@ def create_app(
             max_chains=current.max_chains,
             bucket_width_ms=current.bucket_width_ms,
             version=current.version,
+            wait_attributions=current.wait_attributions,
         )
 
     return app
@@ -198,6 +328,74 @@ def _clean_routes(routes: list[str] | None) -> list[str] | None:
         return None
     cleaned = [route.strip() for route in routes if route.strip()]
     return cleaned or None
+
+
+def _resolve_bucket_number(*candidates: int | None) -> int:
+    """Pick the bucket number from the supported query parameter spellings."""
+    for value in candidates:
+        if value is not None:
+            return value
+    raise HTTPException(
+        status_code=422,
+        detail="A non-negative 'bucket' (or 'bucket_index') query parameter is required.",
+    )
+
+
+async def _render_attribution(
+    store: HistogramStore, route: str, bucket_index: int
+) -> AttributionOut:
+    """Render one frozen attribution snapshot into the public response."""
+    snap: AttributionSnapshot = await store.attribution_query(route, bucket_index)
+    # Aggregation runs outside the store lock and yields in chunks, so ingest
+    # keeps being acknowledged while a large bucket is summed.
+    summary = await aggregate_wait_attribution(snap.items)
+
+    low, high = store.bucket_bounds(bucket_index)
+    # The on-call question is "which downstream is waited on longest": rank
+    # exclusive totals descending, with a stable name tie-break.
+    ranked = sorted(
+        summary.exclusive_by_service.items(),
+        key=lambda item: (-item[1], item[0]),
+    )
+    services = [
+        ServiceAttributionOut(
+            service=service,
+            exclusive_wait_ms=decimal_to_ms(total),
+            exclusive_ms=decimal_to_ms(total),
+        )
+        for service, total in ranked
+    ]
+    service_exclusive_ms = {
+        service: decimal_to_ms(total) for service, total in ranked
+    }
+    overlap_ms = decimal_to_ms(summary.multi_overlap_ms)
+    attributable = summary.attributable_requests
+
+    return AttributionOut(
+        route=route,
+        bucket_index=bucket_index,
+        range_ms=(low, high),
+        total_requests=snap.total_requests,
+        attributable_requests=attributable,
+        services=services,
+        multi_service_overlap_ms=overlap_ms,
+        snapshot_version=snap.version,
+        # Compact compatibility aliases for alternative client naming.
+        index=bucket_index,
+        range=(low, high),
+        count=snap.total_requests,
+        bucket_count=snap.total_requests,
+        request_count=snap.total_requests,
+        attributable_count=attributable,
+        attributed_requests=attributable,
+        attributed_count=attributable,
+        overlap_ms=overlap_ms,
+        overlap_total_ms=overlap_ms,
+        multi_overlap_ms=overlap_ms,
+        service_exclusive_ms=service_exclusive_ms,
+        exclusive_by_service=service_exclusive_ms,
+        service_exclusive_wait_ms=service_exclusive_ms,
+    )
 
 
 def _bucket_label(key: tuple[str, int], store: HistogramStore) -> str:

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Iterable
 
+from .attribution import WaitInterval, parse_downstream_spans
 from .config import Settings
 
 BucketKey = tuple[str, int]
@@ -74,6 +75,24 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class AttributionSnapshot:
+    """Wait-attribution state for one (route, bucket) frozen at query start.
+
+    ``total_requests`` is the bucket's full report count (including requests
+    whose chains never carried a usable ``downstream_spans`` array).  ``items``
+    holds exactly the currently attributable traces paired to this bucket,
+    each with the validated intervals from its latest chain body.
+    """
+
+    version: int
+    route: str
+    bucket_index: int
+    bucket_width_ms: float
+    total_requests: int
+    items: tuple[tuple[str, tuple[WaitInterval, ...]], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AddReportResult:
     trace_id: str
     duplicate: bool
@@ -98,6 +117,7 @@ class Stats:
     max_chains: int
     bucket_width_ms: float
     version: int
+    wait_attributions: int = 0
 
 
 class HistogramStore:
@@ -110,6 +130,19 @@ class HistogramStore:
         self._reports: dict[str, ReportRecord] = {}
         self._counts: dict[BucketKey, int] = {}
         self._chains: OrderedDict[str, ChainRecord] = OrderedDict()
+        # Effective wait attribution per trace: the validated
+        # ``downstream_spans`` of the latest chain body that carried a usable
+        # array (an empty tuple is a valid "no wait" attribution).
+        #
+        # Lifecycle:
+        #   * a chain delivery with a valid array replaces the entry;
+        #   * a delivery without the array / with illegal intervals removes
+        #     it (old attribution withdrawn);
+        #   * chain eviction removes the entry only while the trace is still
+        #     unpaired (no report yet): such a chain must be re-delivered;
+        #   * once a report exists the trace is paired, so its attribution
+        #     survives chain-body eviction and lives here independently.
+        self._wait_attributions: dict[str, tuple[WaitInterval, ...]] = {}
         # Monotonic counters: report order (selection) and mutation version
         # (observability).  Both only ever increase.
         self._report_seq = 0
@@ -164,7 +197,15 @@ class HistogramStore:
         A repeated chain for the same trace refreshes its payload and recency
         rather than consuming a second slot.  Evicting the oldest chain never
         touches bucket counters.
+
+        The payload may carry ``downstream_spans`` (see
+        :mod:`app.attribution`).  Valid arrays (including ``[]``) replace the
+        trace's wait attribution; a missing array or illegal intervals are
+        still accepted as a chain but withdraw any previous attribution.
         """
+        # Parsing is pure CPU on the request-owned payload; do it outside the
+        # lock so a large/malformed body never widens the critical section.
+        intervals, spans_valid = parse_downstream_spans(payload)
         async with self._lock:
             refreshed = trace_id in self._chains
             if refreshed:
@@ -177,7 +218,18 @@ class HistogramStore:
             )
             evicted_trace_id: str | None = None
             while len(self._chains) > self.settings.max_chains:
-                evicted_trace_id, _ = self._chains.popitem(last=False)
+                evicted_trace_id, _evicted_record = self._chains.popitem(last=False)
+                # An unpaired chain leaves with its attribution: the trace has
+                # no report yet, so it can only become attributable after a
+                # fresh chain delivery.  Paired attributions are durable.
+                if evicted_trace_id not in self._reports:
+                    self._wait_attributions.pop(evicted_trace_id, None)
+            if spans_valid:
+                self._wait_attributions[trace_id] = intervals
+            else:
+                # Missing array or illegal intervals: accept the chain body
+                # normally, but withdraw the previous attribution.
+                self._wait_attributions.pop(trace_id, None)
             self._version += 1
             return AddChainResult(
                 trace_id=trace_id,
@@ -250,6 +302,51 @@ class HistogramStore:
         """Extension point used periodically while rendering many buckets."""
         await asyncio.sleep(0)
 
+    # ------------------------------------------------------- wait attribution
+
+    async def attribution_snapshot(
+        self, route: str, bucket_index: int
+    ) -> AttributionSnapshot:
+        """Freeze one (route, bucket)'s attribution state atomically.
+
+        The bucket total comes from the same counters as the histogram.  The
+        attributable items are resolved by joining the durable attribution
+        index to first reports: a trace is attributed to exactly the bucket
+        its first report fixed, so arrival order does not matter.  Taking the
+        snapshot under the lock means a chain/report arriving mid-query can
+        never mix into the result.
+        """
+        bucket_key = (route, bucket_index)
+        async with self._lock:
+            total_requests = self._counts.get(bucket_key, 0)
+            items: list[tuple[str, tuple[WaitInterval, ...]]] = []
+            for trace_id, intervals in self._wait_attributions.items():
+                report = self._reports.get(trace_id)
+                if report is not None and report.bucket_key == bucket_key:
+                    items.append((trace_id, intervals))
+            return AttributionSnapshot(
+                version=self._version,
+                route=route,
+                bucket_index=bucket_index,
+                bucket_width_ms=self.settings.bucket_width_ms,
+                total_requests=total_requests,
+                items=tuple(items),
+            )
+
+    async def attribution_query(
+        self, route: str, bucket_index: int
+    ) -> AttributionSnapshot:
+        """Snapshot an attribution bucket and yield before aggregation.
+
+        Mirrors :meth:`query`: the snapshot is complete before the yield, so
+        ingest and eviction-style chain deliveries processed during the yield
+        are simply not part of this answer.  Aggregation itself additionally
+        yields every ``AGGREGATE_CHUNK`` requests.
+        """
+        snap = await self.attribution_snapshot(route, bucket_index)
+        await self.after_snapshot()
+        return snap
+
     # --------------------------------------------------------------- inspection
 
     async def stats(self) -> Stats:
@@ -261,6 +358,7 @@ class HistogramStore:
                 max_chains=self.settings.max_chains,
                 bucket_width_ms=self.settings.bucket_width_ms,
                 version=self._version,
+                wait_attributions=len(self._wait_attributions),
             )
 
     # ------------------------------------------------------------------- utils

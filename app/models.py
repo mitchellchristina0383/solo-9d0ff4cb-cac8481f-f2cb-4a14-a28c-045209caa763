@@ -110,6 +110,81 @@ class QueryIn(BaseModel):
         return cleaned
 
 
+class AttributionQueryIn(BaseModel):
+    """Request body for ``POST /viz/attribution``: one route + bucket number."""
+
+    # Extra spellings of the bucket parameter are accepted so the POST body
+    # mirrors the GET query aliases.
+    model_config = ConfigDict(extra="ignore")
+
+    route: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
+    bucket: int | None = Field(default=None, ge=0)
+    bucket_index: int | None = Field(default=None, ge=0)
+    index: int | None = Field(default=None, ge=0)
+
+    @field_validator("route")
+    @classmethod
+    def _strip_route(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be blank")
+        return stripped
+
+    def resolved_bucket(self) -> int:
+        """First non-null bucket spelling; raises ``ValueError`` if absent."""
+        for value in (self.bucket, self.bucket_index, self.index):
+            if value is not None:
+                return value
+        raise ValueError("one of 'bucket', 'bucket_index' or 'index' is required")
+
+
+class ServiceAttributionOut(BaseModel):
+    """One service's exclusive downstream wait total in the bucket."""
+
+    service: str
+    # Canonical field: total milliseconds where this service was the only
+    # downstream waited on by the request (same-service overlaps merged).
+    exclusive_wait_ms: float
+    # Compatibility alias carrying the same value for clients that use the
+    # shorter naming.
+    exclusive_ms: float
+
+
+class AttributionOut(BaseModel):
+    """Wait-attribution totals for a single (route, bucket) at one snapshot."""
+
+    route: str
+    bucket_index: int
+    range_ms: tuple[float, float]
+    # Every gateway report counted in the bucket (attributed or not).
+    total_requests: int
+    # Requests whose latest chain carried a valid downstream_spans array
+    # (an empty array counts: the request had no downstream wait).
+    attributable_requests: int
+    # Per-service exclusive wait totals, longest first.
+    services: list[ServiceAttributionOut]
+    # Wall-clock ms spent waiting on >= 2 distinct services at once, summed
+    # over requests (a segment with three services counts once).
+    multi_service_overlap_ms: float
+    snapshot_version: int
+
+    # ---- Compatibility aliases (same values, alternate field names) ----
+    index: int
+    range: tuple[float, float]
+    count: int
+    bucket_count: int
+    request_count: int
+    attributable_count: int
+    attributed_requests: int
+    attributed_count: int
+    overlap_ms: float
+    overlap_total_ms: float
+    multi_overlap_ms: float
+    service_exclusive_ms: dict[str, float]
+    exclusive_by_service: dict[str, float]
+    service_exclusive_wait_ms: dict[str, float]
+
+
 class StatsOut(BaseModel):
     unique_reports: int
     used_buckets: int
@@ -117,3 +192,4 @@ class StatsOut(BaseModel):
     max_chains: int
     bucket_width_ms: float
     version: int
+    wait_attributions: int = 0
